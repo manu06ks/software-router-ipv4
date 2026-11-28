@@ -1,0 +1,806 @@
+#!/usr/bin/env python3
+import json, re, select, signal, socket, struct, sys, time, traceback
+
+ETH_P_ALL = 0x0003          # pede ao socket os quadros de todos os EtherTypes
+ETHERTYPE_IPV4 = 0x0800     #campo que diz o que tem no quadro, se é IPv4, ARP
+ETHERTYPE_ARP = 0x0806
+MAC_BROADCAST = b"\xff" * 6         # ff:ff:ff:ff:ff:ff
+MAC_ZERO = b"\x00" * 6              # 00:00:00:00:00:00
+IP_ZERO = b"\x00" * 4               # 0.0.0.0
+ARP_VALIDADE = 30                   # segundos ate uma entrada do cache expirar
+ARP_FILA_MAXIMA = 16                # pacotes esperando por um mesmo proximo salto
+ARP_REQUISICOES = 3                 # a primeira e as repeticoes de 1 s e 2 s
+ARP_DESISTE = 3                     # segundos ate a resolucao falhar
+PORTA_METRICAS = 9100               # servidor HTTP sobre UDP, no endereco de gerencia
+PROTO_ICMP = 1
+PROTO_UDP = 17
+MOTIVOS = ("quadro", "cabecalho", "ttl", "sem_rota", "arp", "fila_arp", "filtro", "local")
+
+# as 19 metricas, na ordem em que aparecem na resposta (nome, tipo)
+METRICAS = (
+    ("quadros_recebidos_eth0", "counter"),
+    ("quadros_enviados_eth0", "counter"),
+    ("quadros_recebidos_eth1", "counter"),
+    ("quadros_enviados_eth1", "counter"),
+    ("quadros_recebidos_mgmt0", "counter"),
+    ("quadros_enviados_mgmt0", "counter"),
+    ("pacotes_encaminhados", "counter"),
+    ("icmp_gerados", "counter"),
+    ("respostas_http", "counter"),
+    ("arp_entradas", "gauge"),
+    ("arp_pendentes", "gauge"),
+    ("descartes_quadro", "counter"),
+    ("descartes_cabecalho", "counter"),
+    ("descartes_ttl", "counter"),
+    ("descartes_sem_rota", "counter"),
+    ("descartes_arp", "counter"),
+    ("descartes_fila_arp", "counter"),
+    ("descartes_filtro", "counter"),
+    ("descartes_local", "counter"),
+)
+
+# quantos campos cada diretiva do arquivo de configuracao tem, contando a propria diretiva
+CAMPOS_DA_DIRETIVA = {"nome": 2, "interface": 4, "gerencia": 4, "rota": 4, "filtro": 6}
+
+# protocolo de uma regra de filtro -> numero do protocolo no cabecalho IPv4 (None = *)
+PROTOCOLOS_DO_FILTRO = {"icmp": PROTO_ICMP, "udp": PROTO_UDP, "*": None}
+
+# linha de estado de cada resposta HTTP
+ESTADOS_HTTP = {
+    200: "200 OK",
+    400: "400 Bad Request",
+    404: "404 Not Found",
+    501: "501 Not Implemented",
+}
+
+#estado do roteador
+interfaces = []                     # objetos Interface, na ordem do arquivo
+rotas = []                          # objetos Rota: redes conectadas e rotas estaticas
+contadores = {}                     # nome da metrica -> valor
+cache_arp = {}                      # IP (4 bytes) -> (MAC, Interface, instante em que expira)
+pendentes = {}                      # (nome da interface, IP) -> Pendente
+regras = []                         # objetos Regra: as linhas 'filtro', na ordem do arquivo
+
+# interfaces e rotas
+class Interface:
+    #Uma linha 'interface' ou 'gerencia' do arquivo de configuracao
+
+    def __init__(self, nome, endereco, mac, gerencia):
+        ip, prefixo = endereco.split("/")                 # "10.0.1.1/24" -> "10.0.1.1", "24"
+        self.nome = nome                                  # "eth0"
+        self.ip_bytes = socket.inet_aton(ip)              # 4 bytes, como aparece no pacote
+        self.ip = ip_inteiro(self.ip_bytes)               # o mesmo ip como inteiro de 32 bits
+        self.prefixo = int(prefixo)                       # 24
+        self.mascara = mascara_do_prefixo(self.prefixo)   # 255.255.255.0
+        self.rede = self.ip & self.mascara                # 10.0.1.0
+        self.broadcast = self.rede | (~self.mascara & 0xffffffff)         # 10.0.1.255
+        self.mac = bytes.fromhex(mac.replace(":", ""))    # 6 bytes
+        self.gerencia = gerencia                          # True so para a mgmt0
+        self.sock = None                                  # aberto depois, em main()
+
+class Regra:
+    #Uma linha 'filtro' do arquivo de configuracao
+    def __init__(self, acao, protocolo, origem, destino, porta):
+        self.acao = acao                                  # "permitir" ou "negar"
+        self.protocolo = protocolo                        # 1 (icmp), 17 (udp) ou None (*)
+        self.origem = origem                              # (rede, mascara) ou None (*)
+        self.destino = destino                            # (rede, mascara) ou None (*)
+        self.porta = porta                                # porta de destino UDP ou None (*)
+
+
+class Rota:
+    #Uma entrada da tabela de rotas
+    def __init__(self, rede, prefixo, via, iface):
+        self.rede = rede                                  # inteiro de 32 bits
+        self.prefixo = prefixo                            # 0 a 32
+        self.mascara = mascara_do_prefixo(prefixo)
+        self.via = via                                    # proximo salto (4 bytes); None = rede conectada
+        self.iface = iface                                # interface de saida
+
+
+def ip_inteiro(ip_bytes):
+    #4 bytes -> inteiro de 32 bits
+    return struct.unpack("!I", ip_bytes)[0]
+
+def mascara_do_prefixo(prefixo):
+    #24 -> 0xffffff00
+    return (0xffffffff << (32 - prefixo)) & 0xffffffff
+
+def procura_rota(destino):
+    #Devolve a rota de maior prefixo para o destino (inteiro), ou None
+    #No empate de prefixos iguais, vale a rede conectada
+    melhor = None
+    for rota in rotas:
+        if destino & rota.mascara != rota.rede:
+            continue                                      # esta rota nao contem o destino
+        if melhor is None:
+            melhor = rota
+        elif (rota.prefixo, rota.via is None) > (melhor.prefixo, melhor.via is None):
+            melhor = rota
+    return melhor
+
+def interface_com_ip(ip_bytes):
+    #Devolve a interface do roteador que tem este endereco, ou None
+    for iface in interfaces:
+        if iface.ip_bytes == ip_bytes:
+            return iface
+    return None
+
+# configuracao
+class ConfiguracaoInvalida(Exception):
+    #arquivo de configuracao fora das regras; a mensagem diz o motivo
+    pass
+
+
+def le_configuracao(caminho):
+#Le o arquivo, preenche interaces[], rotas[] e regras[] e devolve o nome do roteador
+#valida tudo; arquivo invalido levanta ConfiguracaoInvalida com o motivo
+
+    nome = None
+    rotas_do_arquivo = []                                 # (rede, prefixo, proximo salto em 4 bytes)
+    with open(caminho) as arquivo:
+        for numero, linha in enumerate(arquivo, 1):
+            campos = linha.split()                        # separa por um ou mais espacos
+            if not campos or campos[0].startswith("#"):   # linha vazia ou comentario
+                continue
+            try:
+                diretiva = campos[0]
+                if diretiva not in CAMPOS_DA_DIRETIVA:
+                    raise ConfiguracaoInvalida("diretiva desconhecida: " + diretiva)
+                if len(campos) != CAMPOS_DA_DIRETIVA[diretiva]:
+                    raise ConfiguracaoInvalida("'%s' precisa de %d campos, tem %d"
+                                               % (diretiva, CAMPOS_DA_DIRETIVA[diretiva], len(campos)))
+                if diretiva == "nome":
+                    if nome is not None:
+                        raise ConfiguracaoInvalida("mais de uma diretiva nome")
+                    nome = campos[1]
+                elif diretiva in ("interface", "gerencia"):
+                    interfaces.append(le_interface(campos, diretiva == "gerencia"))
+                elif diretiva == "rota":                  # rota 10.0.4.0/24 via 10.0.12.2
+                    if campos[2] != "via":
+                        raise ConfiguracaoInvalida("falta a palavra via")
+                    rede, prefixo = le_prefixo(campos[1])
+                    rotas_do_arquivo.append((rede, prefixo, le_ip(campos[3])))
+                else:                                     # filtro negar udp 10.0.1.0/24 10.0.4.0/24 53
+                    regras.append(le_filtro(campos))
+            except ConfiguracaoInvalida as erro:
+                raise ConfiguracaoInvalida("linha %d: %s" % (numero, erro))
+
+    confere_interfaces(nome)
+
+    # redes conectadas: uma por interface de dados (a de gerencia nao entra)
+    for iface in interfaces:
+        if not iface.gerencia:
+            rotas.append(Rota(iface.rede, iface.prefixo, None, iface))
+
+    # rotas estaticas: a interface de saida e a da rede que contem o proximo salto
+    prefixos_vistos = set()
+    for rede, prefixo, via in rotas_do_arquivo:
+        destino_texto = "%s/%d" % (texto_ip(struct.pack("!I", rede)), prefixo)
+        if (rede, prefixo) in prefixos_vistos:
+            raise ConfiguracaoInvalida("duas rotas para " + destino_texto)
+        prefixos_vistos.add((rede, prefixo))
+        if interface_com_ip(via) is not None:
+            raise ConfiguracaoInvalida("rota %s: o proximo salto e endereco do roteador" % destino_texto)
+        saida = None
+        for iface in interfaces:
+            if not iface.gerencia and ip_inteiro(via) & iface.mascara == iface.rede:
+                saida = iface
+        if saida is None:
+            raise ConfiguracaoInvalida("rota %s: o proximo salto nao esta numa rede de dados"
+                                       % destino_texto)
+        rotas.append(Rota(rede, prefixo, via, saida))
+    return nome
+
+
+def confere_interfaces(nome):
+    #regras que valem para o arquivo inteiro: nome, gerencia, interfaces repetidas ou sobrepostas
+    if nome is None:
+        raise ConfiguracaoInvalida("falta a diretiva nome")
+    gerencias = [iface for iface in interfaces if iface.gerencia]
+    if len(gerencias) != 1:
+        raise ConfiguracaoInvalida("precisa de exatamente uma diretiva gerencia, tem %d" % len(gerencias))
+    if len(interfaces) == 1:
+        raise ConfiguracaoInvalida("nenhuma diretiva interface")
+
+    for i, a in enumerate(interfaces):                    # cada par de interfaces, uma vez
+        for b in interfaces[i + 1:]:
+            if a.nome == b.nome:
+                raise ConfiguracaoInvalida("duas interfaces com o nome " + a.nome)
+            if a.mac == b.mac:
+                raise ConfiguracaoInvalida("%s e %s com o mesmo endereco fisico" % (a.nome, b.nome))
+            mascara = mascara_do_prefixo(min(a.prefixo, b.prefixo))   # a do prefixo mais curto
+            if a.rede & mascara == b.rede & mascara:
+                raise ConfiguracaoInvalida("redes de %s e %s se sobrepoem" % (a.nome, b.nome))
+
+
+def le_ip(texto):
+    #"10.0.12.2" -> 4 bytes; so aceita quatro numeros de 0 a 255 separados por ponto
+    if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", texto):
+        raise ConfiguracaoInvalida("endereco invalido: " + texto)
+    numeros = [int(parte) for parte in texto.split(".")]
+    if max(numeros) > 255:
+        raise ConfiguracaoInvalida("endereco invalido: " + texto)
+    return bytes(numeros)
+
+
+def le_endereco_e_prefixo(texto):
+    #"10.0.1.1/24" -> (4 bytes, 24); o prefixo vai de 0 a 32
+    partes = texto.split("/")
+    if len(partes) != 2 or not re.fullmatch(r"[0-9]{1,2}", partes[1]) or int(partes[1]) > 32:
+        raise ConfiguracaoInvalida("prefixo invalido: " + texto)
+    return le_ip(partes[0]), int(partes[1])
+
+
+def le_prefixo(texto):
+    #prefixo de rota ou de filtro: "10.0.4.0/24" -> (rede como inteiro, 24); bits de host em zero
+    ip_bytes, prefixo = le_endereco_e_prefixo(texto)
+    rede = ip_inteiro(ip_bytes)
+    if rede & ~mascara_do_prefixo(prefixo) & 0xffffffff:
+        raise ConfiguracaoInvalida("prefixo com bits de host diferentes de zero: " + texto)
+    return rede, prefixo
+
+
+def le_interface(campos, gerencia):
+    #"interface eth0 10.0.1.1/24 02:00:00:00:01:00" -> Interface, depois de conferir os campos
+    le_endereco_e_prefixo(campos[2])                      # so confere a forma
+    if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", campos[3]):
+        raise ConfiguracaoInvalida("endereco fisico invalido: " + campos[3])
+    iface = Interface(campos[1], campos[2], campos[3], gerencia)
+    if iface.ip == iface.rede or iface.ip == iface.broadcast:
+        raise ConfiguracaoInvalida(campos[2] + ": e o endereco de rede ou de broadcast")
+    return iface
+
+
+def le_filtro(campos):
+    #"filtro negar udp 10.0.1.0/24 10.0.4.0/24 53" -> Regra, depois de conferir os campos
+    _, acao, protocolo, origem, destino, porta = campos
+    if acao not in ("permitir", "negar"):
+        raise ConfiguracaoInvalida("acao invalida: " + acao)
+    if protocolo not in PROTOCOLOS_DO_FILTRO:
+        raise ConfiguracaoInvalida("protocolo invalido: " + protocolo)
+
+    if porta == "*":
+        numero_porta = None
+    elif protocolo != "udp":
+        raise ConfiguracaoInvalida("porta numerica so com o protocolo udp")
+    elif re.fullmatch(r"[0-9]+", porta) and 1 <= int(porta) <= 65535:
+        numero_porta = int(porta)
+    else:
+        raise ConfiguracaoInvalida("porta invalida: " + porta)
+
+    return Regra(acao, PROTOCOLOS_DO_FILTRO[protocolo],
+                 le_prefixo_do_filtro(origem), le_prefixo_do_filtro(destino), numero_porta)
+
+
+def le_prefixo_do_filtro(texto):
+    #"*" -> None; "10.0.1.0/24" -> (rede, mascara)
+    if texto == "*":
+        return None
+    rede, prefixo = le_prefixo(texto)
+    return rede, mascara_do_prefixo(prefixo)
+
+# registros
+def registro(evento, **campos):
+    #Grava uma linha JSON na saida padrao: {"t": ..., "evento": ..., campos...}
+    corpo = json.dumps({"evento": evento, **campos})[1:-1]   # tira as chaves { }
+    print('{"t": %.3f, %s}' % (time.time(), corpo), flush=True)
+
+
+def depura(texto):
+    #Mensagem de depuracao: vai para a saida de erro, nunca para a saida padrao
+    print(texto, file=sys.stderr, flush=True)
+
+#convertem bytes para string de MAC e IP
+def texto_ip(ip_bytes):
+    #4 bytes -> 10.0.1.10
+    return socket.inet_ntoa(ip_bytes)
+
+def texto_mac(mac):
+    #6 bytes -> 00:11:22:33:44:55
+    return ":".join("%02x" % b for b in mac)
+
+#descartes
+def descarta_quadro():
+    #descarte com motivo quadro, só conta, sem registro
+    contadores["descartes_quadro"] += 1
+
+def descarta_cabecalho():
+    #descarte com motivo cabecalho
+    contadores["descartes_cabecalho"] += 1
+
+def descarta(motivo, pacote, regra=None):
+    #Descarte de um pacote IPv4 com cabecalho legivel: conta e grava o registro
+    contadores["descartes_" + motivo] += 1
+    extra = {"regra": regra} if regra is not None else {}   # so o descarte por filtro leva a regra
+    registro("descarte", motivo=motivo,
+             origem=texto_ip(pacote[12:16]), destino=texto_ip(pacote[16:20]),
+             protocolo=pacote[9], **extra)
+
+
+#  sockets
+def abre(nome):
+    #Abre o socket bruto (AF_PACKET) ligado a uma interface.
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    s.bind((nome, 0))
+    return s
+
+def envia(iface, mac_destino, ethertype, dados):
+    #Monta e envia um quadro Ethernet.
+    #iface: Interface por onde enviar
+    #mac_destino: 6 bytes
+    #ethertype: inteiro de 16 bits
+    #dados: bytes do pacote a enviar (IPv4, ARP, etc)
+    quadro = mac_destino + iface.mac + struct.pack("!H", ethertype) + dados
+    quadro = quadro.ljust(60, b"\x00")   # Ethernet exige no minimo 60 bytes
+    iface.sock.send(quadro)
+    contadores["quadros_enviados_" + iface.nome] += 1
+
+#ethernet
+def trata_quadro(iface, quadro):
+    #recebe um quadro ethernet e decide para onde ele vai
+    if len(quadro) < 14:
+        return descarta_quadro()  # nem cabe o cabecalho Ethernet
+
+    #bytes 0 a 5 são o destino, 6 a 11 a origem, 12 e 13 o EtherType; o resto são os dados.
+    mac_destino = quadro[0:6]
+    ethertype = struct.unpack("!H", quadro[12:14])[0]
+    dados = quadro[14:]
+
+    if mac_destino != iface.mac and mac_destino != MAC_BROADCAST:
+        return descarta_quadro()  # não é para mim nem broadcast
+
+    if ethertype == ETHERTYPE_ARP:
+        trata_arp(iface, dados)
+    elif ethertype == ETHERTYPE_IPV4:
+        trata_ip(iface, dados, mac_destino == MAC_BROADCAST)
+    else:
+        descarta_quadro()  # IPv6, VLAN e qualquer outro
+
+#ARP
+FORMATO_ARP = "!HHBBH6s4s6s4s"      # os 28 bytes de uma mensagem ARP
+class Pendente:
+    #Um proximo salto cujo endereco fisico ainda esta sendo resolvido
+    def __init__(self, iface, ip_bytes):
+        self.iface = iface                                # por onde saem as requisicoes
+        self.ip_bytes = ip_bytes                          # o proximo salto procurado
+        self.inicio = time.time()                         # instante da primeira requisicao
+        self.envios = 0                                   # requisicoes ja enviadas
+        self.fila = []                                    # objetos NaFila, na ordem de chegada
+
+
+class NaFila:
+    #Um pacote esperando a resolucao ARP
+    def __init__(self, pacote, original, iface_chegada, em_broadcast):
+        self.pacote = pacote                              # pronto para enviar
+        self.original = original                          # como chegou; None se o roteador o criou
+        self.iface_chegada = iface_chegada                # por onde chegou; None se o roteador o criou
+        self.em_broadcast = em_broadcast                  # chegou num quadro de broadcast?
+
+
+def trata_arp(iface, mensagem):
+    if len(mensagem) < 28:
+        return descarta_quadro()
+
+    (hardware, protocolo, tam_hardware, tam_protocolo, operacao,
+     mac_remetente, ip_remetente, _mac_alvo, ip_alvo) = struct.unpack(FORMATO_ARP, mensagem[:28])
+
+    if (hardware, protocolo, tam_hardware, tam_protocolo) != (1, ETHERTYPE_IPV4, 6, 4):
+        return descarta_quadro()                          # nao e Ethernet + IPv4
+    if operacao not in (1, 2):
+        return descarta_quadro()                          # nem requisicao nem resposta
+
+    # mensagem valida que nao e para mim: ignorada (nao e descarte)
+    if ip_alvo != iface.ip_bytes or ip_remetente == IP_ZERO:
+        return
+
+    aprende(iface, ip_remetente, mac_remetente)
+
+    if operacao == 1:                                     # requisicao: respondo
+        resposta = struct.pack(FORMATO_ARP,
+                               1, ETHERTYPE_IPV4, 6, 4,
+                               2,                         # operacao 2 = resposta
+                               iface.mac, iface.ip_bytes,       # remetente: eu
+                               mac_remetente, ip_remetente)     # alvo: quem perguntou
+        envia(iface, mac_remetente, ETHERTYPE_ARP, resposta)
+
+#validade de 30s, grava os registros
+def aprende(iface, ip_bytes, mac):
+    #cria ou atualiza a entrada do cache arp e solta fila
+    cache_arp[ip_bytes] = (mac, iface, time.time() + ARP_VALIDADE)  # grava validade
+    registro("arp_aprendido", ip=texto_ip(ip_bytes), mac=texto_mac(mac), interface=iface.nome)
+
+    pendente = pendentes.pop((iface.nome, ip_bytes), None)
+    if pendente is not None:
+        for item in pendente.fila:
+            envia(iface, mac, ETHERTYPE_IPV4, item.pacote)
+
+def envia_requisicao_arp(pendente):
+    #pergunta em broadcast quem tem o proximo salto
+    iface = pendente.iface
+    requisicao = struct.pack(FORMATO_ARP,
+                             1, ETHERTYPE_IPV4, 6, 4,
+                             1,                         # operacao 1 = requisicao
+                             iface.mac, iface.ip_bytes,       # remetente: eu
+                             MAC_ZERO, pendente.ip_bytes)      # alvo: quem tem o proximo salto
+    envia(iface, MAC_BROADCAST, ETHERTYPE_ARP, requisicao)
+    pendente.envios += 1
+
+def envia_pelo_arp(iface_saida, proximo_salto, pacote,
+                   original=None, iface_chegada=None, em_broadcast=False):
+    #envia pacote ip ao proximo salto, resolvendo endereco fisico
+    entrada = cache_arp.get(proximo_salto)
+    if entrada is not None and entrada[2] > time.time():  # conhecido e ainda nao expirou
+        return envia(iface_saida, entrada[0], ETHERTYPE_IPV4, pacote) 
+
+    chave = (iface_saida.nome, proximo_salto)
+    pendente = pendentes.get(chave)
+    if pendente is None:                                  # primeira vez: comeca a resolucao
+        pendente = Pendente(iface_saida, proximo_salto)
+        pendentes[chave] = pendente
+        envia_requisicao_arp(pendente)
+
+    if len(pendente.fila) >= ARP_FILA_MAXIMA:             # fila cheia: descarta sem ICMP
+        return descarta("fila_arp", pacote)
+    pendente.fila.append(NaFila(pacote, original, iface_chegada, em_broadcast))
+
+
+def tempos_do_arp(agora):
+    #chamada a cada volta do laco principal: repeticoes, falhas e expiracoes do ARP
+
+    # resolucoes pendentes: repete a requisicao em 1 s e 2 s, desiste em 3 s
+    for chave, pendente in list(pendentes.items()):       # copia: o dicionario muda no caminho
+        espera = agora - pendente.inicio
+        if espera >= ARP_DESISTE:
+            falha_arp(chave, pendente)
+        elif pendente.envios < ARP_REQUISICOES and espera >= pendente.envios:
+            envia_requisicao_arp(pendente)                # 1 envio feito -> repete em 1 s; 2 -> em 2 s
+
+    # cache: remove as entradas com mais de 30 s
+    for ip_bytes, entrada in list(cache_arp.items()):
+        if agora >= entrada[2]:
+            del cache_arp[ip_bytes]
+            registro("arp_expirado", ip=texto_ip(ip_bytes))
+
+
+def falha_arp(chave, pendente):
+    #o proximo salto nao respondeu: registra, descarta a fila e avisa as origens com 3/1
+    del pendentes[chave]                                  # nada fica guardado: o proximo pacote recomeca
+    registro("arp_falhou", ip=texto_ip(pendente.ip_bytes), interface=pendente.iface.nome)
+    for item in pendente.fila:
+        descarta("arp", item.pacote)
+        if item.original is not None:                     # veio de outra maquina: gera 3/1
+            erro_icmp(3, 1, item.original, item.iface_chegada,
+                      item.iface_chegada.ip_bytes, item.em_broadcast)
+
+#checksum e montagem de pacotes
+def checksum(dados):
+    #Checksum da Internet (RFC 1071) sobre uma sequencia de bytes
+    if len(dados) % 2:
+        dados += b"\x00"                                  # tamanho impar: um zero so para a conta
+    soma = sum(struct.unpack("!%dH" % (len(dados) // 2), dados))   # soma as palavras de 16 bits
+    while soma >> 16:
+        soma = (soma & 0xffff) + (soma >> 16)             # devolve o "vai um" para a soma
+    return ~soma & 0xffff                                 # complemento de um
+
+
+def monta_ip(protocolo, origem, destino, dados):
+    #Monta um pacote IPv4 criado pelo roteador: cabecalho de 20 bytes + dados
+    cabecalho = struct.pack("!BBHHHBBH4s4s",
+                            0x45,                         # versao 4, cabecalho de 5 x 4 = 20 bytes
+                            0,                            # tipo de servico
+                            20 + len(dados),              # tamanho total
+                            0,                            # identificacao
+                            0,                            # flags e deslocamento
+                            64,                           # TTL
+                            protocolo,
+                            0,                            # checksum, zerado para o calculo
+                            origem, destino)
+    return cabecalho[:10] + struct.pack("!H", checksum(cabecalho)) + cabecalho[12:] + dados
+
+
+def monta_icmp(tipo, codigo, resto, dados):
+    #Monta uma mensagem ICMP; 'resto' sao os 4 bytes depois do checksum.
+    mensagem = struct.pack("!BBH", tipo, codigo, 0) + resto + dados
+    return mensagem[:2] + struct.pack("!H", checksum(mensagem)) + mensagem[4:]
+
+#ipv4
+def trata_ip(iface, dados, em_broadcast):
+    #segue a ordem de processamento
+        # 1. validacao
+    if len(dados) < 20:
+        return descarta_cabecalho()
+    versao = dados[0] >> 4
+    tam_cabecalho = (dados[0] & 0x0f) * 4                 # campo IHL vezes 4 bytes
+    tam_total = struct.unpack("!H", dados[2:4])[0]
+    if versao != 4 or tam_cabecalho < 20:
+        return descarta_cabecalho()
+    if tam_total < tam_cabecalho or tam_total > len(dados):
+        return descarta_cabecalho()
+    if checksum(dados[:tam_cabecalho]) != 0:              # com o campo preenchido, a conta da 0
+        return descarta_cabecalho()
+
+    pacote = dados[:tam_total]                            # o que passar disso e preenchimento
+    ttl = pacote[8]
+    destino = pacote[16:20]
+
+    # 2. broadcast e multicast
+    if destino_coletivo(ip_inteiro(destino)):
+        return descarta("local", pacote)
+
+    # 3. entrega local
+    dona = interface_com_ip(destino)
+    if dona is not None:
+        return entrega_local(iface, dona, pacote, tam_cabecalho, em_broadcast)
+
+    # 4. filtragem; o que chega pela gerencia nao e encaminhado
+    if iface.gerencia:
+        return descarta("local", pacote)
+    regra = filtra(pacote, tam_cabecalho)
+    if regra is not None:
+        return descarta("filtro", pacote, regra)          # sem mensagem ICMP
+
+    # 5. TTL
+    if ttl <= 1:
+        descarta("ttl", pacote)
+        return erro_icmp(11, 0, pacote, iface, iface.ip_bytes, em_broadcast)
+
+    # 6. rota
+    rota = procura_rota(ip_inteiro(destino))
+    if rota is None:
+        descarta("sem_rota", pacote)
+        return erro_icmp(3, 0, pacote, iface, iface.ip_bytes, em_broadcast)
+
+    # 7. encaminhamento: TTL menos 1 e checksum refeito; o resto fica como chegou
+    novo = bytearray(pacote)
+    novo[8] = ttl - 1
+    novo[10:12] = b"\x00\x00"
+    novo[10:12] = struct.pack("!H", checksum(bytes(novo[:tam_cabecalho])))
+    contadores["pacotes_encaminhados"] += 1
+
+    proximo_salto = rota.via if rota.via is not None else destino
+    envia_pelo_arp(rota.iface, proximo_salto, bytes(novo), pacote, iface, em_broadcast)
+
+def filtra(pacote, tam_cabecalho):
+    #devolve o numero da regra que nega o pacote, ou None se ele pode seguir
+    protocolo = pacote[9]
+    origem = ip_inteiro(pacote[12:16])
+    destino = ip_inteiro(pacote[16:20])
+    deslocamento = struct.unpack("!H", pacote[6:8])[0] & 0x1fff
+
+    for numero, regra in enumerate(regras, 1):            # numeradas a partir de 1
+        if regra.protocolo is not None and regra.protocolo != protocolo:
+            continue
+        if regra.origem is not None and origem & regra.origem[1] != regra.origem[0]:
+            continue
+        if regra.destino is not None and destino & regra.destino[1] != regra.destino[0]:
+            continue
+        if regra.porta is not None:
+            if deslocamento != 0 or len(pacote) < tam_cabecalho + 4:
+                continue                                  # sem cabecalho UDP: regra com porta nao casa
+            porta_destino = struct.unpack("!H", pacote[tam_cabecalho + 2:tam_cabecalho + 4])[0]
+            if porta_destino != regra.porta:
+                continue
+        # a primeira regra que casa decide
+        return numero if regra.acao == "negar" else None
+    return None                                           # nenhuma regra casou: permitido
+
+
+def destino_coletivo(destino):
+    #Devolve True se o destino for broadcast ou multicast
+    if destino == 0xffffffff:
+            return True
+    if destino >> 28 == 0xe:                 # 224.0.0.0/4
+            return True
+    return any(destino == iface.broadcast for iface in interfaces)
+
+def entrega_local(iface, dona, pacote, tam_cabecalho, em_broadcast):
+    #Pacote cujo destino e um endereco do roteador
+    protocolo = pacote[9]
+    conteudo = pacote[tam_cabecalho:]                     # a mensagem ICMP ou o datagrama UDP
+
+    # antes da tabela: o que falha na validacao sai com o motivo 'cabecalho'
+    if protocolo == PROTO_ICMP:
+        if len(conteudo) < 8:
+            return descarta_cabecalho()
+        if conteudo[0] == 8 and checksum(conteudo) != 0:  # echo request com checksum errado
+            return descarta_cabecalho()
+    if protocolo == PROTO_UDP and not udp_valido(pacote, conteudo):
+        return descarta_cabecalho()
+
+    # endereco de gerencia pedido por interface de dados, ou o contrario
+    if dona.gerencia != iface.gerencia:
+        return descarta("local", pacote)
+
+    # echo request -> echo reply
+    if protocolo == PROTO_ICMP and conteudo[0] == 8:
+        resposta = monta_icmp(0, 0, conteudo[4:8], conteudo[8:])   # mesmos id, sequencia e dados
+        contadores["icmp_gerados"] += 1
+        origem, destino = pacote[16:20], pacote[12:16]             # invertidos
+        return envia_gerado(monta_ip(PROTO_ICMP, origem, destino, resposta), iface)
+
+    if protocolo == PROTO_UDP:
+        porta_destino = struct.unpack("!H", conteudo[2:4])[0]
+        if dona.gerencia and porta_destino == PORTA_METRICAS:
+            return servidor_http(iface, pacote, conteudo)
+        # qualquer outro UDP: porta sem servico -> descarte e 3/3
+        descarta("local", pacote)
+        return erro_icmp(3, 3, pacote, iface, pacote[16:20], em_broadcast)
+
+    # ICMP de outro tipo ou qualquer outro protocolo
+    descarta("local", pacote)
+
+
+def udp_valido(pacote, datagrama):
+    #confere o tamanho e o checksum de um datagrama UDP dirigido ao roteador
+    if len(datagrama) < 8:                                # nem cabe o cabecalho UDP
+        return False
+    tam_udp = struct.unpack("!H", datagrama[4:6])[0]
+    if tam_udp < 8 or tam_udp > len(datagrama):
+        return False
+    if datagrama[6:8] == b"\x00\x00":                     # checksum zero: o remetente nao calculou
+        return True
+    return checksum_udp(pacote[12:16], pacote[16:20], datagrama[:tam_udp]) == 0
+
+
+def checksum_udp(origem, destino, datagrama):
+    #checksum UDP: pseudocabecalho (origem, destino, zero, protocolo 17, tamanho) + datagrama
+    pseudo = origem + destino + struct.pack("!BBH", 0, PROTO_UDP, len(datagrama))
+    return checksum(pseudo + datagrama)
+
+def envia_gerado(pacote, iface_chegada):
+    #Envia um pacote criado pelo roteador, em resposta a algo que chegou por iface_chegada
+    destino = pacote[16:20]
+    if iface_chegada.gerencia:                            # veio pela gerencia: volta por ela
+        return envia_pelo_arp(iface_chegada, destino, pacote)
+
+    rota = procura_rota(ip_inteiro(destino))
+    if rota is None:
+        return descarta("sem_rota", pacote)               # sem gerar outra mensagem
+    proximo_salto = rota.via if rota.via is not None else destino
+    envia_pelo_arp(rota.iface, proximo_salto, pacote)
+
+#HTTP sobre UDP: servidor de metricas
+def servidor_http(iface, pacote, datagrama):
+    #atende uma requisicao HTTP que chegou num datagrama UDP, na porta 9100 da gerencia
+    tam_udp = struct.unpack("!H", datagrama[4:6])[0]
+    porta_cliente = struct.unpack("!H", datagrama[0:2])[0]
+    requisicao = datagrama[8:tam_udp]                     # o que vem depois do cabecalho UDP
+
+    codigo = codigo_http(requisicao)
+    corpo = corpo_metricas() if codigo == 200 else b""    # montado antes de contar esta resposta
+
+    cabecalhos = "HTTP/1.1 " + ESTADOS_HTTP[codigo] + "\r\n"
+    if codigo == 200:
+        cabecalhos += "Content-Type: text/plain; version=0.0.4\r\n"
+    cabecalhos += "Content-Length: %d\r\n" % len(corpo)
+    cabecalhos += "\r\n"                                  # linha vazia: fim dos cabecalhos
+    resposta = cabecalhos.encode() + corpo
+
+    contadores["respostas_http"] += 1
+    origem, destino = pacote[16:20], pacote[12:16]        # invertidos
+    resposta_udp = monta_udp(origem, destino, PORTA_METRICAS, porta_cliente, resposta)
+    envia_gerado(monta_ip(PROTO_UDP, origem, destino, resposta_udp), iface)
+
+
+def codigo_http(requisicao):
+    #analisa a requisicao e devolve o codigo da resposta: 200, 400, 404 ou 501
+    cabecalhos, linha_vazia, _ = requisicao.partition(b"\r\n\r\n")
+    if not linha_vazia:                                   # falta a linha vazia: malformada
+        return 400
+    primeira_linha = cabecalhos.split(b"\r\n")[0]
+    partes = primeira_linha.split(b" ")                   # METODO CAMINHO VERSAO
+    if len(partes) != 3 or b"" in partes:                 # nao sao 3 campos com um unico espaco
+        return 400
+    metodo, caminho, versao = partes
+    if versao not in (b"HTTP/1.1", b"HTTP/1.0"):
+        return 400
+    if metodo != b"GET":
+        return 501
+    if caminho != b"/metrics":
+        return 404
+    return 200
+
+
+def corpo_metricas():
+    #as 19 metricas no formato de texto do Prometheus
+    valores = dict(contadores)                            # copia dos contadores neste instante
+    valores["arp_entradas"] = len(cache_arp)
+    valores["arp_pendentes"] = sum(len(pendente.fila) for pendente in pendentes.values())
+
+    linhas = []
+    for nome, tipo in METRICAS:
+        linhas.append("# TYPE %s %s\n" % (nome, tipo))
+        linhas.append("%s %d\n" % (nome, valores[nome]))
+    return "".join(linhas).encode()
+
+
+def monta_udp(origem, destino, porta_origem, porta_destino, dados):
+    #monta um datagrama UDP com o checksum calculado
+    tamanho = 8 + len(dados)
+    datagrama = struct.pack("!HHHH", porta_origem, porta_destino, tamanho, 0) + dados
+    soma = checksum_udp(origem, destino, datagrama)
+    if soma == 0:
+        soma = 0xffff                                     # zero quer dizer "sem checksum"
+    return datagrama[:6] + struct.pack("!H", soma) + datagrama[8:]
+
+
+#icmp: mensagens de erro
+def origem_identifica_host(origem):
+    #False para origens que nao sao de uma unica maquina (RFC 1812, 4.3.2.7)
+    valor = ip_inteiro(origem)
+    if valor == 0:                                        # 0.0.0.0
+        return False
+    if valor >> 24 == 127:                                # 127.0.0.0/8
+        return False
+    if valor >> 28 >= 0xe:                                # 224.0.0.0/4 e 240.0.0.0/4
+        return False
+    return not any(valor == iface.broadcast for iface in interfaces)
+
+
+def erro_icmp(tipo, codigo, original, iface_chegada, origem_resposta, em_broadcast):
+    #Gera 11/0, 3/0, 3/1 ou 3/3 sobre o pacote 'original', se as regras permitirem.
+    tam_cabecalho = (original[0] & 0x0f) * 4
+    deslocamento = struct.unpack("!H", original[6:8])[0] & 0x1fff
+
+    if original[9] == PROTO_ICMP and len(original) > tam_cabecalho:
+        if original[tam_cabecalho] in (3, 4, 5, 11, 12):  # nunca erro sobre erro ICMP
+            return
+    if deslocamento != 0:                                 # fragmento que nao e o primeiro
+        return
+    if em_broadcast:                                      # chegou em quadro de broadcast
+        return
+    if not origem_identifica_host(original[12:16]):
+        return
+
+    # 4 bytes zero + cabecalho IP original inteiro + 8 primeiros bytes depois dele
+    mensagem = monta_icmp(tipo, codigo, b"\x00" * 4, original[:tam_cabecalho + 8])
+    contadores["icmp_gerados"] += 1
+    envia_gerado(monta_ip(PROTO_ICMP, origem_resposta, original[12:16], mensagem), iface_chegada)
+
+def main():
+    if len(sys.argv) != 2:
+        depura("uso: roteador ARQUIVO")
+        sys.exit(1)
+
+    try:
+        nome = le_configuracao(sys.argv[1])
+    except (ConfiguracaoInvalida, OSError) as erro:      # arquivo invalido ou ilegivel
+        depura("configuracao invalida: %s" % erro)
+        sys.exit(1)
+
+    iface_do_socket = {}     # socket -> Interface por onde o quadro chegou
+    for iface in interfaces:
+        iface.sock = abre(iface.nome)
+        iface_do_socket[iface.sock] = iface
+        contadores["quadros_recebidos_" + iface.nome] = 0
+        contadores["quadros_enviados_" + iface.nome] = 0
+    for motivo in MOTIVOS:
+        contadores["descartes_" + motivo] = 0
+    contadores["pacotes_encaminhados"] = 0
+    contadores["icmp_gerados"] = 0
+    contadores["respostas_http"] = 0
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # encerra ao receber SIGTERM
+    registro("inicio", roteador=nome)
+
+    sockets = list(iface_do_socket)
+    while True:
+        # espera um quadro em qualquer socket, por no maximo 0,05 s
+        prontos, _, _ = select.select(sockets, [], [], 0.05)
+        for s in prontos:
+            quadro, endereco = s.recvfrom(65535)
+            if endereco[2] == socket.PACKET_OUTGOING:       # quadro que eu mesmo enviei
+                continue
+            iface = iface_do_socket[s]
+            contadores["quadros_recebidos_" + iface.nome] += 1
+            try:
+                trata_quadro(iface, quadro)
+            except Exception:                               # um erro no codigo nao derruba o roteador
+                depura("erro ao tratar quadro de %s: %s" % (iface.nome, quadro.hex()))
+                depura(traceback.format_exc())
+        tempos_do_arp(time.time())
+
+
+if __name__ == "__main__":
+    main()
